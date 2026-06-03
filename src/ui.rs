@@ -345,7 +345,7 @@ fn draw_progress_popup(f: &mut Frame, app: &App) {
     f.render_widget(Clear, popup_area);
 
     let popup_block = Block::default()
-        .title(" 🔄 새로고침 진행 중... ")
+        .title(" 🔄 Refreshing... ")
         .title_style(
             Style::default()
                 .fg(Color::Cyan)
@@ -386,49 +386,92 @@ fn draw_progress_popup(f: &mut Frame, app: &App) {
 
 fn draw_copy_confirm_popup(f: &mut Frame, app: &App) {
     if let Some(copy_info) = &app.copy_info {
+        let has_error = app.copy_error.is_some();
+        let height = if has_error { 16 } else { 14 };
+        
         let popup_area = if copy_info.from_left_to_right {
-            panel_centered_rect_rows(50, 14, f.area(), true)
+            panel_centered_rect_rows(50, height, f.area(), true)
         } else {
-            panel_centered_rect_rows(50, 14, f.area(), false)
+            panel_centered_rect_rows(50, height, f.area(), false)
         };
 
         f.render_widget(Clear, popup_area);
 
-        let title = if copy_info.from_left_to_right {
-            " ▶️ Copy to RIGHT panel "
+        let title = if has_error {
+            " Copy Failed "
+        } else if copy_info.from_left_to_right {
+            " Copy to RIGHT panel "
         } else {
-            " ◀️ Copy to LEFT panel "
+            " Copy to LEFT panel "
+        };
+
+        let border_color = if has_error {
+            Color::Red
+        } else {
+            Color::Green
         };
 
         let popup_block = Block::default()
             .title(title)
             .title_style(
                 Style::default()
-                    .fg(Color::Green)
+                    .fg(border_color)
                     .add_modifier(Modifier::BOLD),
             )
             .borders(Borders::ALL)
-            .border_style(Style::default().fg(Color::Green));
+            .border_style(Style::default().fg(border_color));
 
         let popup_inner = popup_block.inner(popup_area);
         f.render_widget(popup_block, popup_area);
 
         let popup_chunks = Layout::default()
             .direction(Direction::Vertical)
-            .constraints([
-                Constraint::Length(1),
-                Constraint::Length(3),
-                Constraint::Length(2),
-                Constraint::Length(3),
-                Constraint::Min(0),
-                Constraint::Length(1),
-            ])
+            .constraints(if has_error {
+                vec![
+                    Constraint::Length(1),
+                    Constraint::Length(3),
+                    Constraint::Length(2),
+                    Constraint::Length(2),
+                    Constraint::Length(3),
+                    Constraint::Min(0),
+                    Constraint::Length(1),
+                ]
+            } else {
+                vec![
+                    Constraint::Length(1),
+                    Constraint::Length(3),
+                    Constraint::Length(2),
+                    Constraint::Length(3),
+                    Constraint::Min(0),
+                    Constraint::Length(1),
+                ]
+            })
             .split(popup_inner);
 
         draw_copy_paths(f, copy_info, popup_chunks[1], popup_area.width);
-        draw_copy_info(f, copy_info, popup_chunks[3]);
-        draw_copy_buttons(f, popup_chunks[5]);
+        
+        if has_error {
+            if let Some(error) = &app.copy_error {
+                draw_copy_error(f, error, popup_chunks[2], popup_area.width);
+            }
+            draw_copy_info(f, copy_info, popup_chunks[4]);
+            draw_copy_buttons(f, popup_chunks[6], has_error);
+        } else {
+            draw_copy_info(f, copy_info, popup_chunks[3]);
+            draw_copy_buttons(f, popup_chunks[5], has_error);
+        }
     }
+}
+
+fn draw_copy_error(f: &mut Frame, error: &str, area: Rect, _popup_width: u16) {
+    use ratatui::widgets::Wrap;
+    
+    let error_para = Paragraph::new(vec![Line::from(vec![
+        Span::styled(error, Style::default().fg(Color::Red).add_modifier(Modifier::BOLD))
+    ])])
+    .alignment(Alignment::Center)
+    .wrap(Wrap { trim: false });
+    f.render_widget(error_para, area);
 }
 
 fn draw_copy_paths(f: &mut Frame, copy_info: &CopyInfo, area: Rect, popup_width: u16) {
@@ -495,21 +538,33 @@ fn draw_copy_info(f: &mut Frame, copy_info: &CopyInfo, area: Rect) {
     f.render_widget(info, area);
 }
 
-fn draw_copy_buttons(f: &mut Frame, area: Rect) {
-    let buttons = Paragraph::new(vec![Line::from(vec![
-        Span::styled(
-            "Enter",
-            Style::default()
-                .fg(Color::Green)
-                .add_modifier(Modifier::BOLD),
-        ),
-        Span::raw(" - OK    "),
-        Span::styled(
-            "Esc",
-            Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
-        ),
-        Span::raw(" - Cancel"),
-    ])])
+fn draw_copy_buttons(f: &mut Frame, area: Rect, has_error: bool) {
+    let buttons = if has_error {
+        Paragraph::new(vec![Line::from(vec![
+            Span::styled(
+                "Enter/Esc",
+                Style::default()
+                    .fg(Color::Yellow)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::raw(" - Close"),
+        ])])
+    } else {
+        Paragraph::new(vec![Line::from(vec![
+            Span::styled(
+                "Enter",
+                Style::default()
+                    .fg(Color::Green)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::raw(" - OK    "),
+            Span::styled(
+                "Esc",
+                Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
+            ),
+            Span::raw(" - Cancel"),
+        ])])
+    }
     .alignment(Alignment::Center);
     f.render_widget(buttons, area);
 }

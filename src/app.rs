@@ -83,6 +83,7 @@ pub struct App {
     pub viewport_height: u16,
     pub toolbar_area: Rect,
     pub copy_info: Option<CopyInfo>,
+    pub copy_error: Option<String>,
     pub delete_info: Option<DeleteInfo>,
     saved_left_selection: Option<usize>,
     saved_right_selection: Option<usize>,
@@ -112,6 +113,7 @@ impl App {
             viewport_height: 24,
             toolbar_area: Rect::default(),
             copy_info: None,
+            copy_error: None,
             delete_info: None,
             saved_left_selection: None,
             saved_right_selection: None,
@@ -754,21 +756,36 @@ impl App {
 
             self.save_current_state();
 
-            if copy_info.source_path.is_dir() {
-                self.copy_dir_all(&copy_info.source_path, &copy_info.target_path)?;
+            let result = if copy_info.source_path.is_dir() {
+                self.copy_dir_all(&copy_info.source_path, &copy_info.target_path)
             } else {
                 if let Some(parent) = copy_info.target_path.parent() {
-                    fs::create_dir_all(parent)?;
+                    if let Err(e) = fs::create_dir_all(parent) {
+                        Err(anyhow::anyhow!("Failed to create directory '{}': {}", parent.display(), e))
+                    } else {
+                        Self::copy_file_without_xattrs(&copy_info.source_path, &copy_info.target_path)?;
+                        self.preserve_file_attributes(&copy_info.source_path, &copy_info.target_path)
+                            .map_err(|e| anyhow::anyhow!("Failed to preserve attributes for '{}': {}", 
+                                copy_info.target_path.display(), e))
+                    }
+                } else {
+                    Self::copy_file_without_xattrs(&copy_info.source_path, &copy_info.target_path)?;
+                    self.preserve_file_attributes(&copy_info.source_path, &copy_info.target_path)
+                        .map_err(|e| anyhow::anyhow!("Failed to preserve attributes for '{}': {}", 
+                            copy_info.target_path.display(), e))
                 }
-                fs::copy(&copy_info.source_path, &copy_info.target_path)?;
-                self.preserve_file_attributes(&copy_info.source_path, &copy_info.target_path)?;
+            };
+
+            if let Err(e) = result {
+                self.copy_error = Some(format!("{}", e));
+                return Ok(());
             }
 
-            // Partial update instead of full refresh
             self.partial_update_after_copy(&copy_info)?;
         }
 
         self.copy_info = None;
+        self.copy_error = None;
         self.mode = AppMode::DirectoryView;
         Ok(())
     }
@@ -776,23 +793,61 @@ impl App {
     fn copy_dir_all(&self, src: &std::path::Path, dst: &std::path::Path) -> Result<()> {
         use std::fs;
 
-        fs::create_dir_all(dst)?;
+        fs::create_dir_all(dst)
+            .map_err(|e| anyhow::anyhow!("Failed to create directory '{}': {}", dst.display(), e))?;
 
-        for entry in fs::read_dir(src)? {
-            let entry = entry?;
+        for entry in fs::read_dir(src)
+            .map_err(|e| anyhow::anyhow!("Failed to read directory '{}': {}", src.display(), e))? 
+        {
+            let entry = entry.map_err(|e| anyhow::anyhow!("Failed to read directory entry: {}", e))?;
             let src_path = entry.path();
             let dst_path = dst.join(entry.file_name());
 
             if src_path.is_dir() {
                 self.copy_dir_all(&src_path, &dst_path)?;
-                self.preserve_file_attributes(&src_path, &dst_path)?;
+                if let Err(e) = self.preserve_file_attributes(&src_path, &dst_path) {
+                    return Err(anyhow::anyhow!("Failed to preserve attributes for '{}': {}", dst_path.display(), e));
+                }
             } else {
-                fs::copy(&src_path, &dst_path)?;
-                self.preserve_file_attributes(&src_path, &dst_path)?;
+                Self::copy_file_without_xattrs(&src_path, &dst_path)?;
+                if let Err(e) = self.preserve_file_attributes(&src_path, &dst_path) {
+                    return Err(anyhow::anyhow!("Failed to preserve attributes for '{}': {}", dst_path.display(), e));
+                }
             }
         }
 
-        self.preserve_file_attributes(src, dst)?;
+        if let Err(e) = self.preserve_file_attributes(src, dst) {
+            return Err(anyhow::anyhow!("Failed to preserve attributes for '{}': {}", dst.display(), e));
+        }
+
+        Ok(())
+    }
+
+    fn copy_file_without_xattrs(src: &std::path::Path, dst: &std::path::Path) -> Result<()> {
+        use std::fs;
+        use std::io::{Read, Write};
+
+        let mut src_file = fs::File::open(src)
+            .map_err(|e| anyhow::anyhow!("Failed to open source '{}': {}", src.display(), e))?;
+        
+        let mut dst_file = fs::File::create(dst)
+            .map_err(|e| anyhow::anyhow!("Failed to create destination '{}': {}", dst.display(), e))?;
+        
+        let mut buffer = vec![0u8; 64 * 1024];
+        loop {
+            let bytes_read = src_file.read(&mut buffer)
+                .map_err(|e| anyhow::anyhow!("Failed to read from '{}': {}", src.display(), e))?;
+            if bytes_read == 0 {
+                break;
+            }
+            dst_file.write_all(&buffer[..bytes_read])
+                .map_err(|e| anyhow::anyhow!("Failed to write to '{}': {}", dst.display(), e))?;
+        }
+
+        let src_metadata = fs::metadata(src)
+            .map_err(|e| anyhow::anyhow!("Failed to read permissions from '{}': {}", src.display(), e))?;
+        
+        let _ = fs::set_permissions(dst, src_metadata.permissions());
 
         Ok(())
     }
@@ -800,12 +855,16 @@ impl App {
     fn preserve_file_attributes(&self, src: &std::path::Path, dst: &std::path::Path) -> Result<()> {
         use std::fs;
 
-        let src_metadata = fs::metadata(src)?;
+        let src_metadata = fs::metadata(src)
+            .map_err(|e| anyhow::anyhow!("Failed to read metadata from '{}': {}", src.display(), e))?;
 
         if src_metadata.is_file() {
-            let modified_time = src_metadata.modified()?;
-            let dst_file = fs::File::open(dst)?;
-            dst_file.set_modified(modified_time)?;
+            let modified_time = src_metadata.modified()
+                .map_err(|e| anyhow::anyhow!("Failed to get modified time from '{}': {}", src.display(), e))?;
+            let dst_file = fs::File::open(dst)
+                .map_err(|e| anyhow::anyhow!("Failed to open '{}' for setting modified time: {}", dst.display(), e))?;
+            dst_file.set_modified(modified_time)
+                .map_err(|e| anyhow::anyhow!("Failed to set modified time on '{}': {}", dst.display(), e))?;
         }
 
         Ok(())
@@ -1135,6 +1194,7 @@ impl App {
 
     pub fn cancel_copy(&mut self) {
         self.copy_info = None;
+        self.copy_error = None;
         self.mode = AppMode::DirectoryView;
     }
 
@@ -1487,8 +1547,10 @@ impl App {
                             }
                         }
                     } else if self.mode == AppMode::CopyConfirm {
-                        if let Err(e) = self.execute_copy() {
-                            eprintln!("Copy failed: {}", e);
+                        if self.copy_error.is_some() {
+                            self.cancel_copy();
+                        } else if let Err(e) = self.execute_copy() {
+                            self.copy_error = Some(format!("{}", e));
                         }
                     } else if self.mode == AppMode::DeleteConfirm {
                         if let Err(e) = self.execute_delete() {
